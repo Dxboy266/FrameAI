@@ -65,4 +65,42 @@ class FramingPlannerTest {
         // 画面里完整可见的上边不能被切
         assertTrue("推荐框 ${r.plan!!.target} 切到了主体上边", r.plan!!.target.t <= kb.box.t + 0.01f)
     }
+
+    @Test
+    fun comparesAgainstFullCurrentViewNotShrunkReference() {
+        // 真机实测教训：92% 居中参照框会因 GAIC 偏好小框而虚高约 0.3 分，把 0.4~0.7 的真实增益抵消成「构图不错」
+        val person = Subject(SubjectKind.PERSON, "person", NRect(0.28f, 0.26f, 0.62f, 0.84f), 0.9f)
+        var refSeen: NRect? = null
+        FramingPlanner().evaluate(scene(SceneType.PORTRAIT_FULL, person), person) { boxes ->
+            refSeen = boxes.last()
+            FloatArray(boxes.size) { if (it == boxes.lastIndex) 0.85f else 1.55f }
+        }
+        assertEquals(NRect.FULL, refSeen)
+    }
+
+    @Test
+    fun sceneFollowsTrackedSubjectNotBackgroundPerson() {
+        val dog = Subject(SubjectKind.PET, "dog", NRect(0.3f, 0.4f, 0.7f, 0.7f), 0.9f)
+        assertEquals(SceneType.PET, FramingPlanner.sceneFor(dog, SceneType.PORTRAIT_HALF))
+        val person = Subject(SubjectKind.PERSON, "person", NRect(0.3f, 0.4f, 0.7f, 0.7f), 0.9f)
+        assertEquals(SceneType.PORTRAIT_FULL, FramingPlanner.sceneFor(person, SceneType.PORTRAIT_FULL))
+        assertEquals(SceneType.PORTRAIT_HALF, FramingPlanner.sceneFor(person, SceneType.LANDSCAPE))
+    }
+
+    @Test
+    fun cameraPanCandidateCanBringEdgeSubjectToThirds() {
+        // 主体贴左边缘（中心 x=0.12）：只有允许推荐框探出画面左侧（l < 0），才能把它放到三分线上
+        val tv = Subject(SubjectKind.OBJECT, "tv", NRect(0.02f, 0.4f, 0.22f, 0.6f), 0.8f)
+        val p = FramingPlanner(minGain = 0.1f, maxOffFrame = 0.2f).plan(scene(SceneType.OBJECT, tv), tv) { boxes ->
+            FloatArray(boxes.size) {
+                val b = boxes[it]
+                val rx = (tv.box.cx - b.l) / b.w
+                -Math.abs(rx - (1f / 3f)).toFloat() * 10f
+            }
+        }
+        assertNotNull(p)
+        assertTrue("推荐框应允许探出画面左侧以对准三分线，实际 ${p!!.target}", p.target.l < 0f)
+        val rx = (tv.box.cx - p.target.l) / p.target.w
+        assertEquals(1f / 3f, rx, 0.03f)
+    }
 }

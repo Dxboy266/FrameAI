@@ -2,9 +2,14 @@ package com.framecam.camera
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -109,6 +114,7 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -133,7 +139,7 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
     // ---- 只在分析线程访问 ----
     private var vision: VisionAnalyzer? = null
     private var gaic: GaicScorer? = null
-    private val planner = FramingPlanner()
+    private var planner = FramingPlanner()
     private val picker = CompositionEngine()
     private var phase = Phase.IDLE
     private var track: Subject? = null
@@ -165,6 +171,34 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
     private var thumb by mutableStateOf<Bitmap?>(null)
     private var aiInfo by mutableStateOf("")
 
+    // ---- 仅 debug 包的回放测试（adb 广播注入 3:4 测试图，可模拟对准过程）----
+    @Volatile private var replayCmd: String? = null
+    @Volatile private var replayAutoAlign = true
+    private var replaySrc: Bitmap? = null          // 只在分析线程访问
+    private var replayU = 0.5f                     // 当前模拟取景中心在测试原图中的位置
+    private var replayV = 0.5f
+    private var replayBaseZoom = 1f
+    private var lastNudgeMs = 0L
+    private var lastLoggedPhase = Phase.IDLE
+    private var perfCount = 0
+    private var perfInferSum = 0L
+    private var perfWindowStart = 0L
+    private var vTiming = ""
+    @Volatile private var tuneCmd: String? = null
+    private val replayReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            if (i == null) return
+            if (i.hasExtra("minGain") || i.hasExtra("maxOff")) {
+                tuneCmd = "${i.getFloatExtra("minGain", 0.3f)},${i.getFloatExtra("maxOff", 0.16f)},${i.getIntExtra("grid", 7)}"
+            }
+            if (i.getBooleanExtra("stop", false)) replayCmd = "STOP"
+            else i.getStringExtra("file")?.let { f ->
+                replayAutoAlign = i.getBooleanExtra("autoAlign", true)
+                replayCmd = f
+            }
+        }
+    }
+
     private val camPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) bind() else hint = "需要相机权限才能拍摄"
     }
@@ -181,8 +215,9 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
         setupGestures()
         sensors = getSystemService(SensorManager::class.java)
         analysisExec.execute {
-            val v = VisionAnalyzer(applicationContext); val vOk = v.load(); vision = v
+            val v = VisionAnalyzer(applicationContext); val vOk = v.load()
             val g = GaicScorer(applicationContext); val gOk = g.load(); gaic = if (gOk) g else null
+            vision = v   // 视觉与构图模型全部加载预热完成后再开放给分析帧
             val info = "检测 ${v.delegateInfo} · 构图 ${if (gOk) g.delegate else "失败"}"
             Log.i(TAG, "models: $info")
             runOnUiThread {
@@ -191,6 +226,9 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
             }
         }
         setContent { Screen() }
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            ContextCompat.registerReceiver(this, replayReceiver, IntentFilter(ACTION_REPLAY), ContextCompat.RECEIVER_EXPORTED)
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) bind()
         else camPerm.launch(Manifest.permission.CAMERA)
     }
@@ -207,6 +245,7 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(replayReceiver) }
         runCatching { provider?.unbindAll() }
         analysisExec.execute { vision?.close(); vision = null; gaic?.close(); gaic = null }
         analysisExec.shutdown(); ioExec.shutdown()
@@ -257,6 +296,8 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
         }
         onAnalysis { reset() }
     }
+
+    private fun effSceneFor(scene: SceneType) = FramingPlanner.sceneFor(track, scene)
 
     private fun onAnalysis(block: () -> Unit) { if (!analysisExec.isShutdown) analysisExec.execute(block) }
 
@@ -312,18 +353,70 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
         img.use {
             val v = vision ?: return
             try {
+                handleReplayCmd()
+                replaySrc?.let { src ->
+                    stepReplay(v, src)
+                    return
+                }
                 val src = it.toBitmap()
                 val s = 512f / max(src.width, src.height)
                 // 转正 + 降采样；前摄预览是镜像的，分析帧也镜像，坐标才与画面一致
                 val m = Matrix().apply { postRotate(it.imageInfo.rotationDegrees.toFloat()); postScale(if (mirror) -s else s, s) }
                 val bmp = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
                 if (bmp !== src) src.recycle()
-                step(v.analyze(bmp), bmp)
+                val a = v.analyze(bmp); vTiming = v.stageTiming
+                step(a, bmp)
                 bmp.recycle()
             } catch (e: Throwable) {
                 Log.e(TAG, "analyze", e)
             }
         }
+    }
+
+    /** 分析线程：处理回放测试的装载 / 停止命令。 */
+    private fun handleReplayCmd() {
+        tuneCmd?.let { t ->
+            tuneCmd = null
+            val p = t.split(",").map { it.toFloat() }
+            planner = FramingPlanner(p[0], p[1], p[2].toInt())
+            Log.i(TAG, "planner tuned minGain=${p[0]} maxOff=${p[1]} grid=${p[2].toInt()}")
+        }
+        val cmd = replayCmd ?: return
+        replayCmd = null
+        if (cmd == "STOP") {
+            replaySrc?.recycle(); replaySrc = null
+            zoomJob?.cancel(); zoomJob = null
+            reset()
+            Log.i(TAG, "replay STOP")
+            return
+        }
+        val f = java.io.File(filesDir, cmd)
+        val bmp = BitmapFactory.decodeFile(f.absolutePath)
+        if (bmp == null) { Log.e(TAG, "replay 读取失败：${f.absolutePath}"); return }
+        replaySrc?.recycle()
+        replaySrc = bmp
+        replayU = 0.5f; replayV = 0.5f; replayBaseZoom = curZoom
+        zoomJob?.cancel(); zoomJob = null
+        reset()
+        Log.i(TAG, "replay LOAD $cmd ${bmp.width}x${bmp.height} autoAlign=$replayAutoAlign baseZoom=$replayBaseZoom")
+    }
+
+    /** 分析线程：按当前真实变焦倍率从测试原图（外圈做了 2 倍镜像扩展，中心 1/3 为原图）裁切模拟画面。 */
+    private fun stepReplay(v: VisionAnalyzer, src: Bitmap) {
+        val z = (curZoom / replayBaseZoom).coerceIn(0.2f, 20f)
+        val fw = (1f / (3f * z)).coerceAtMost(1f); val fh = (1f / (3f * z)).coerceAtMost(1f)
+        val l = (replayU - fw / 2f).coerceIn(0f, 1f - fw)
+        val t = (replayV - fh / 2f).coerceIn(0f, 1f - fh)
+        val sl = (l * src.width).roundToInt().coerceIn(0, src.width - 1)
+        val st = (t * src.height).roundToInt().coerceIn(0, src.height - 1)
+        val sw = (fw * src.width).roundToInt().coerceIn(1, src.width - sl)
+        val sh = (fh * src.height).roundToInt().coerceIn(1, src.height - st)
+        val crop = Bitmap.createBitmap(src, sl, st, sw, sh)
+        val bmp = Bitmap.createScaledBitmap(crop, 384, 512, true)
+        if (crop !== src && crop !== bmp) crop.recycle()
+        val a = v.analyze(bmp); vTiming = v.stageTiming
+        step(a, bmp)
+        bmp.recycle()
     }
 
     private fun step(a: SceneAnalysis, bmp: Bitmap) {
@@ -344,7 +437,9 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
                 if (g != null && now >= scanAfter) {
                     val (w, h) = g.inputSize(bmp.height > bmp.width)
                     val small = Bitmap.createScaledBitmap(bmp, w, h, true)
+                    val tPlan = SystemClock.elapsedRealtime()
                     val res = try { planner.evaluate(a, track) { boxes -> g.score(small, boxes) } } finally { small.recycle() }
+                    val planMs = SystemClock.elapsedRealtime() - tPlan
                     val p = res.plan
                     val t = track
                     when {
@@ -352,15 +447,22 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
                         t == null -> { plan = p; rel = null; startZoom(p) }
                         else -> { plan = p; rel = toRel(p.target, t.box); phase = Phase.GUIDING; alignedSince = 0L }
                     }
-                    Log.d(TAG, "plan pass=$passes scene=${a.scene} subject=${t?.label} box=${t?.box} valid=${res.valid}/${res.total} bestGain=${res.bestGain} -> ${p?.target} rule=${p?.rule}")
+                    Log.d(TAG, "plan pass=$passes scene=${effSceneFor(a.scene)} subject=${t?.label} box=${t?.box} valid=${res.valid}/${res.total} bestGain=${res.bestGain} top=${res.topScore} refFull=${res.refScore} planMs=$planMs -> ${p?.target} rule=${p?.rule}")
                 }
             }
             Phase.GUIDING -> {
                 val t = track; val r = rel
                 if (t == null || r == null) { reset(); message = "主体丢失，请重新点「AI 构图」" }
                 else {
-                    target = fromRel(r, t.box)
-                    aligned = abs(target.cx - 0.5f) < 0.04f && abs(target.cy - 0.5f) < 0.04f
+                    val tg = fromRel(r, t.box)
+                    target = tg
+                    if (replaySrc != null && replayAutoAlign && now - lastNudgeMs > 100) {
+                        lastNudgeMs = now
+                        val crop = (replayBaseZoom / (3f * curZoom)).coerceAtMost(1f)
+                        replayU = (replayU + (tg.cx - 0.5f) * crop * 0.5f).coerceIn(0.05f, 0.95f)
+                        replayV = (replayV + (tg.cy - 0.5f) * crop * 0.5f).coerceIn(0.05f, 0.95f)
+                    }
+                    aligned = abs(tg.cx - 0.5f) < 0.055f && abs(tg.cy - 0.5f) < 0.055f
                     if (aligned) { if (alignedSince == 0L) alignedSince = now; if (now - alignedSince > 350) plan?.let { startZoom(it.copy(target = target!!)) } }
                     else alignedSince = 0L
                     message = "请对准彩色圆环"
@@ -372,9 +474,22 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
             }
             Phase.DONE -> message = doneText
         }
-        val tipList = tips(a, track, plan?.rule?.takeIf { phase != Phase.IDLE && phase != Phase.SCANNING })
+        if (phase != lastLoggedPhase) {
+            Log.d(TAG, "phase $lastLoggedPhase -> $phase")
+            lastLoggedPhase = phase
+        }
+        perfCount++; perfInferSum += a.inferenceMs
+        if (perfWindowStart == 0L) perfWindowStart = now
+        if (now - perfWindowStart >= 2000) {
+            Log.d(TAG, String.format(Locale.US, "perf fps=%.1f inferAvg=%.0fms %s phase=%s zoom=%.2f", perfCount * 1000f / (now - perfWindowStart), perfInferSum.toFloat() / perfCount, vTiming, phase, curZoom))
+            perfCount = 0; perfInferSum = 0L; perfWindowStart = now
+        }
+        val effScene = FramingPlanner.sceneFor(track, a.scene)
+        val rawTips = tips(a.copy(scene = effScene), track, plan?.rule?.takeIf { phase != Phase.IDLE && phase != Phase.SCANNING }, showDistance = phase == Phase.IDLE)
         val look = recommend(a.scene)
         val ph = phase
+        // AI 已判定「构图不错」时，不再同时弹出「后退一点」这类相反建议
+        val tipList = if (ph == Phase.DONE && doneText == FramingPlanner.GOOD) rawTips.filter { !it.text.contains("后退") } else rawTips
         val subjBox = track?.box
         runOnUiThread {
             if (isFinishing) return@runOnUiThread
@@ -436,6 +551,11 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
                 return it
             }
         }
+        if (phase == Phase.IDLE) {
+            // 未开始构图时跟随当前最优主体，避免被第一帧的误检锁死（例如路人比狗先检出一帧）
+            picker.pickPrimary(a)?.let { track = it }
+            return track
+        }
         val t = track ?: return picker.pickPrimary(a)
         val m = a.subjects.filter { it.label == t.label }
             .maxByOrNull { it.box.iou(t.box) * 2f - (abs(it.box.cx - t.box.cx) + abs(it.box.cy - t.box.cy)) }
@@ -449,13 +569,15 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
     private fun fromRel(r: NRect, s: NRect): NRect { val k = scaleOf(s); return NRect(s.cx + r.l * k, s.cy + r.t * k, s.cx + r.r * k, s.cy + r.b * k) }
 
     /** 气泡：距离、镜头高度、水平、构图规则（最多 3 条）。 */
-    private fun tips(a: SceneAnalysis, s: Subject?, rule: String?): List<Tip> {
+    private fun tips(a: SceneAnalysis, s: Subject?, rule: String?, showDistance: Boolean = true): List<Tip> {
         val out = ArrayList<Tip>()
         val pt = pitch
         if (s != null && s.kind == SubjectKind.PERSON) {
-            when {
-                a.scene == SceneType.PORTRAIT_FULL && (s.box.h > 0.93f || s.box.b > 0.985f) -> out += Tip("距离太近，后退一些", ORANGE)
-                s.box.h < 0.35f -> out += Tip("再靠近一些", ORANGE)
+            if (showDistance) {
+                when {
+                    a.scene == SceneType.PORTRAIT_FULL && (s.box.h > 0.93f || s.box.b > 0.985f) -> out += Tip("距离太近，后退一些", ORANGE)
+                    s.box.h < 0.35f -> out += Tip("再靠近一些", ORANGE)
+                }
             }
             if (a.scene == SceneType.PORTRAIT_FULL && pt > 18f) out += Tip("镜头放低，与腰部齐平", PINK)
             else if (pt > 28f) out += Tip("手机端平一点，别俯拍", PINK)
@@ -597,6 +719,7 @@ class CameraActivity : ComponentActivity(), SensorEventListener {
 
     companion object {
         private const val TAG = "FrameCam.Camera"
+        private const val ACTION_REPLAY = "com.framecam.DEBUG_REPLAY"
         private const val IDLE_HINT = "点「AI 构图」，自动找到最佳取景"
         private const val MAX_PASSES = 2
         private const val ORANGE = 0xFFFFC27AL

@@ -14,25 +14,44 @@ data class Plan(val target: NRect, val gain: Float, val rule: String) {
 }
 
 /** 一次规划的结果：plan 为空时 reason 是给用户看的原因；valid / total / bestGain 用于调参。 */
-data class PlanResult(val plan: Plan?, val reason: String, val valid: Int, val total: Int, val bestGain: Float?)
+data class PlanResult(
+    val plan: Plan?, val reason: String, val valid: Int, val total: Int, val bestGain: Float?,
+    val topScore: Float? = null, val refScore: Float? = null,
+)
 
 /**
  * 「AI 自动调整焦段」：同画幅候选取景框 → 摄影硬规则过滤（主体完整、不切脸、不切关节）→ GAIC 美学打分。
  * GAIC 只学过保留一半以上画面的裁切，所以单次最多收紧到边长 72%（约 1.4×），更大的倍率靠多轮逐步收紧。
- * 边长 96% 以上超出训练分布（实测分数系统性偏低），因此候选与参照都止于 92%。
+ * 「保持现状」参照框必须是用户当前真正看到的完整画面 NRect.FULL：92% 框会因 GAIC 偏好小框而虚高约 0.3 分，掩盖真实改进。
+ * 候选允许少量探出当前画面 maxOffFrame（对应轻微转动机位），且保留完整画面内网格。
  */
-class FramingPlanner(private val minGain: Float = 0.3f) {
+class FramingPlanner(
+    private val minGain: Float = 0.25f,
+    private val maxOffFrame: Float = 0.10f,
+    private val grid: Int = GRID,
+) {
 
-    /** 「保持现状」的参照框：边长 92% 居中。 */
-    val reference = NRect(0.04f, 0.04f, 0.96f, 0.96f)
+    /** 「保持现状」的参照框：当前完整画面。 */
+    val reference = NRect.FULL
 
     fun candidates(centeredOnly: Boolean): List<NRect> {
         val out = ArrayList<NRect>()
         for (s in SIZES) {
             if (centeredOnly) { val m = (1f - s) / 2f; out += NRect(m, m, m + s, m + s); continue }
-            for (j in 0 until GRID) for (i in 0 until GRID) {
-                val l = (1f - s) * i / (GRID - 1); val t = (1f - s) * j / (GRID - 1)
-                out += NRect(l, t, l + s, t + s)
+            // 保留完整的画面内网格（不随 maxOff 稀释），额外补向四周轻微转动机位的候选
+            val shifts = floatArrayOf(0f, -maxOffFrame, maxOffFrame)
+            val seen = HashSet<Long>()
+            for (dj in shifts) for (di in shifts) {
+                if (di != 0f && dj != 0f) continue   // 只加正交方向的机位偏移，避免候选数膨胀
+                for (j in 0 until grid) for (i in 0 until grid) {
+                    val l = (1f - s) * i / (grid - 1) + di
+                    val t = (1f - s) * j / (grid - 1) + dj
+                    // 至少一半面积落在当前画面内
+                    val ov = (minOf(1f, l + s) - maxOf(0f, l)).coerceAtLeast(0f) * (minOf(1f, t + s) - maxOf(0f, t)).coerceAtLeast(0f) / (s * s)
+                    if (ov < 0.5f) continue
+                    val key = (l * 100).toInt().toLong() * 1000L + (t * 100).toInt()
+                    if (seen.add(key)) out += NRect(l, t, l + s, t + s)
+                }
             }
         }
         return out
@@ -42,18 +61,20 @@ class FramingPlanner(private val minGain: Float = 0.3f) {
     fun plan(a: SceneAnalysis, primary: Subject?, score: (List<NRect>) -> FloatArray): Plan? = evaluate(a, primary, score).plan
 
     fun evaluate(a: SceneAnalysis, primary: Subject?, score: (List<NRect>) -> FloatArray): PlanResult {
-        val group = groupOf(a, primary)
+        val scene = sceneFor(primary, a.scene)
+        val group = groupOf(a.copy(scene = scene), primary)
         val all = candidates(primary == null)
-        val cands = all.filter { primary == null || valid(it, primary, group, a.scene) }
+        val cands = all.filter { primary == null || valid(it, primary, group, scene) }
         if (cands.isEmpty()) return PlanResult(null, NO_ROOM, 0, all.size, null)
         val s = score(cands + reference)
         require(s.size == cands.size + 1) { "打分数量不符：${s.size} / ${cands.size + 1}" }
         var bi = 0
         for (i in cands.indices) if (s[i] > s[bi]) bi = i
         val gain = s[bi] - s.last()
-        if (gain < minGain) return PlanResult(null, GOOD, cands.size, all.size, gain)
-        return PlanResult(Plan(cands[bi], gain, ruleName(cands[bi], primary, a.scene)), "", cands.size, all.size, gain)
+        if (gain < minGain) return PlanResult(null, GOOD, cands.size, all.size, gain, s[bi], s.last())
+        return PlanResult(Plan(cands[bi], gain, ruleName(cands[bi], primary, scene)), "", cands.size, all.size, gain, s[bi], s.last())
     }
+
 
     private fun groupOf(a: SceneAnalysis, p: Subject?): List<Subject> = when {
         p == null -> emptyList()
@@ -103,8 +124,23 @@ class FramingPlanner(private val minGain: Float = 0.3f) {
         private const val EDGE = 0.02f
         private const val TOL = 0.01f
         val SIZES = floatArrayOf(0.72f, 0.76f, 0.80f, 0.84f, 0.88f, 0.92f)
-        const val GRID = 5
+        const val GRID = 7
         private val FULL_SCENES = setOf(SceneType.PORTRAIT_FULL, SceneType.GROUP, SceneType.PET, SceneType.CAR, SceneType.OBJECT)
         private val JOINTS = intArrayOf(15, 16, 25, 26, 27, 28)
+
+        /** 构图语境跟随跟踪主体：跟踪的是宠物时，即使背景里检测到路人，也按宠物而不是人像构图。 */
+        fun sceneFor(p: Subject?, scene: SceneType): SceneType {
+            if (p == null) return scene
+            return when (p.kind) {
+                SubjectKind.PERSON -> when (scene) {
+                    SceneType.GROUP, SceneType.PORTRAIT_FULL, SceneType.PORTRAIT_HALF -> scene
+                    else -> SceneType.PORTRAIT_HALF
+                }
+                SubjectKind.PET -> SceneType.PET
+                SubjectKind.CAR -> SceneType.CAR
+                SubjectKind.FOOD -> SceneType.FOOD
+                else -> if (scene == SceneType.LANDSCAPE || scene == SceneType.ARCHITECTURE) scene else SceneType.OBJECT
+            }
+        }
     }
 }

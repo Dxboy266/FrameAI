@@ -25,10 +25,19 @@ import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 class VisionAnalyzer(private val ctx: Context) : AutoCloseable {
 
     var delegateInfo = ""; private set
+    var stageTiming = ""; private set
     var loadError: String? = null; private set
     private var detector: ObjectDetector? = null
     private var face: FaceDetector? = null
     private var pose: PoseLandmarker? = null
+    private var lastTs = 0L
+
+    /** VIDEO 模式要求同一实例的时间戳严格递增。 */
+    private fun nextTimestamp(): Long {
+        val t = SystemClock.uptimeMillis()
+        lastTs = if (t > lastTs) t else lastTs + 1
+        return lastTs
+    }
 
     fun load(): Boolean {
         loadError = null
@@ -37,16 +46,19 @@ class VisionAnalyzer(private val ctx: Context) : AutoCloseable {
         // "ToTensorConverter: input data size does not match expected size"（模拟器上 GPU 创建即失败，所以之前没暴露）
         detector = tryBoth("efficientdet_lite0.tflite", parts, listOf(Delegate.CPU)) { base ->
             ObjectDetector.createFromOptions(ctx, ObjectDetector.ObjectDetectorOptions.builder()
-                .setBaseOptions(base).setRunningMode(RunningMode.IMAGE).setMaxResults(10).setScoreThreshold(0.35f).build())
+                .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setMaxResults(10).setScoreThreshold(0.35f).build())
         }
         face = tryBoth("blaze_face_short_range.tflite", parts) { base ->
             FaceDetector.createFromOptions(ctx, FaceDetector.FaceDetectorOptions.builder()
-                .setBaseOptions(base).setRunningMode(RunningMode.IMAGE).setMinDetectionConfidence(0.5f).build())
+                .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setMinDetectionConfidence(0.5f).build())
         }
+        // GPU 模型逐个空跑一次，等 MediaPipe 内部 GL 线程把委托/着色器编译完再建下一个，避免并发编译触发驱动 SIGBUS
+        warmupFace()
         pose = tryBoth("pose_landmarker_lite.task", parts) { base ->
             PoseLandmarker.createFromOptions(ctx, PoseLandmarker.PoseLandmarkerOptions.builder()
-                .setBaseOptions(base).setRunningMode(RunningMode.IMAGE).setNumPoses(1).build())
+                .setBaseOptions(base).setRunningMode(RunningMode.VIDEO).setNumPoses(1).build())
         }
+        warmupPose()
         delegateInfo = parts.joinToString("  ")
         if (detector == null) loadError = "主体检测模型加载失败"
         return detector != null
@@ -66,6 +78,24 @@ class VisionAnalyzer(private val ctx: Context) : AutoCloseable {
         return null
     }
 
+    private fun warmupFace() {
+        val f = face ?: return
+        val bmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+        val img = BitmapImageBuilder(bmp).build()
+        runCatching { f.detectForVideo(img, nextTimestamp()) }
+            .onFailure { Log.w(TAG, "face warmup failed: ${it.message}") }
+        bmp.recycle()
+    }
+
+    private fun warmupPose() {
+        val p = pose ?: return
+        val bmp = Bitmap.createBitmap(192, 256, Bitmap.Config.ARGB_8888)
+        val img = BitmapImageBuilder(bmp).build()
+        runCatching { p.detectForVideo(img, nextTimestamp()) }
+            .onFailure { Log.w(TAG, "pose warmup failed: ${it.message}") }
+        bmp.recycle()
+    }
+
     /** 在后台线程调用。bitmap 建议长边 ≤ 640。 */
     fun analyze(bmp: Bitmap, smallW: Int = 96): SceneAnalysis {
         val t0 = SystemClock.elapsedRealtime()
@@ -73,27 +103,32 @@ class VisionAnalyzer(private val ctx: Context) : AutoCloseable {
         val img = BitmapImageBuilder(bmp).build()
 
         val subjects = ArrayList<Subject>()
-        detector?.detect(img)?.detections()?.forEach { d ->
+        val ts = nextTimestamp()
+        val t1 = SystemClock.elapsedRealtime()
+        detector?.detectForVideo(img, ts)?.detections()?.forEach { d ->
             val c = d.categories().firstOrNull() ?: return@forEach
             val bb = d.boundingBox()
             val box = NRect(bb.left / W, bb.top / H, bb.right / W, bb.bottom / H).clamp()
             if (box.area < 0.004f) return@forEach
             subjects += Subject(kindOf(c.categoryName()), c.categoryName(), box, c.score())
         }
+        val t2 = SystemClock.elapsedRealtime()
         // 人脸：归属到包含它的人物框
-        val faces = face?.detect(img)?.detections()?.map {
+        val faces = face?.detectForVideo(img, ts)?.detections()?.map {
             val bb = it.boundingBox(); NRect(bb.left / W, bb.top / H, bb.right / W, bb.bottom / H).clamp()
         } ?: emptyList()
+        val t3 = SystemClock.elapsedRealtime()
         val persons = subjects.filter { it.kind == SubjectKind.PERSON }
         // 姿态：只有单人时运行，节省算力
         var kps: List<Pair<Float, Float>>? = null
         var vis: List<Float>? = null
         if (persons.size == 1 && pose != null) {
-            pose!!.detect(img).landmarks().firstOrNull()?.let { lm ->
+            pose!!.detectForVideo(img, ts).landmarks().firstOrNull()?.let { lm ->
                 kps = lm.map { it.x() to it.y() }
                 vis = lm.map { it.visibility().orElse(0f) }
             }
         }
+        val t4 = SystemClock.elapsedRealtime()
         val merged = subjects.map { s ->
             if (s.kind != SubjectKind.PERSON) s else {
                 val f = faces.filter { s.box.contains(it, 0.03f) }.maxByOrNull { it.area }
@@ -114,6 +149,8 @@ class VisionAnalyzer(private val ctx: Context) : AutoCloseable {
         val st = ClassicCv.analyze(px, smallW, sh, merged.map { it.box })
 
         val scene = classify(merged, st, vis)
+        val t5 = SystemClock.elapsedRealtime()
+        stageTiming = "setup=${t1 - t0} det=${t2 - t1} face=${t3 - t2} pose=${t4 - t3} cv=${t5 - t4}"
         return SceneAnalysis(
             frameW = bmp.width, frameH = bmp.height, subjects = merged, scene = scene,
             horizonDeg = st.horizon?.deg, horizonY = st.horizon?.y,

@@ -91,6 +91,10 @@ class GaicScorer(private val ctx: Context) : AutoCloseable {
     private val backbones = HashMap<Boolean, Interpreter>()  // key：是否竖拍
     private var head: Interpreter? = null
     private val gpus = ArrayList<GpuDelegate>()
+    private var inBuf: ByteBuffer? = null
+    private var outBuf: ByteBuffer? = null
+    private var hIn: ByteBuffer? = null
+    private var hOut: ByteBuffer? = null
 
     fun load(): Boolean = try {
         val parts = ArrayList<String>()
@@ -144,10 +148,10 @@ class GaicScorer(private val ctx: Context) : AutoCloseable {
 
         // 主干：RGB 0..255（NHWC float）→ 特征（NHWC）→ 转为 CHW
         val px = IntArray(w * h).also { bmp.getPixels(it, 0, w, 0, 0, w, h) }
-        val inBuf = buffer(w * h * 3 * 4)
+        val inBuf = (inBuf?.takeIf { it.capacity() == w * h * 3 * 4 } ?: buffer(w * h * 3 * 4)).also { this.inBuf = it }
         for (c in px) { inBuf.putFloat(((c shr 16) and 0xFF).toFloat()); inBuf.putFloat(((c shr 8) and 0xFF).toFloat()); inBuf.putFloat((c and 0xFF).toFloat()) }
         val fh = h / GaicAlign.STRIDE; val fw = w / GaicAlign.STRIDE; val ch = GaicAlign.CHANNELS
-        val outBuf = buffer(fh * fw * ch * 4)
+        val outBuf = (outBuf?.takeIf { it.capacity() == fh * fw * ch * 4 } ?: buffer(fh * fw * ch * 4)).also { this.outBuf = it }
         inBuf.rewind(); bb.run(inBuf, outBuf)
         outBuf.rewind()
         val nhwc = FloatArray(fh * fw * ch).also { outBuf.asFloatBuffer().get(it) }
@@ -160,7 +164,8 @@ class GaicScorer(private val ctx: Context) : AutoCloseable {
         val aligned = FloatArray(HEAD_N * GaicAlign.FEAT_LEN)
         val tmp = FloatArray(ch * GaicAlign.SAMPLES * GaicAlign.SAMPLES)
         val box = FloatArray(4)
-        val hIn = buffer(aligned.size * 4); val hOut = buffer(HEAD_N * 4)
+        val hIn = (this.hIn ?: buffer(aligned.size * 4)).also { this.hIn = it }
+        val hOut = (this.hOut ?: buffer(HEAD_N * 4)).also { this.hOut = it }
         var start = 0
         while (start < boxes.size) {
             val n = minOf(HEAD_N, boxes.size - start)
@@ -184,6 +189,7 @@ class GaicScorer(private val ctx: Context) : AutoCloseable {
         backbones.values.forEach { it.close() }; backbones.clear()
         head?.close(); head = null
         gpus.forEach { it.close() }; gpus.clear()
+        inBuf = null; outBuf = null; hIn = null; hOut = null
     }
 
     private fun buffer(bytes: Int): ByteBuffer = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())

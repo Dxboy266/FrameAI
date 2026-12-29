@@ -56,18 +56,25 @@ object ClassicCv {
         val rhoN = h * 2
         var best = 0f; var bestA = 0f; var bestRho = 0
         val acc = FloatArray(rhoN)
+        // 候选边缘像素的梯度角度只算一次；原先在 49 个角度循环里重复算 atan，占单帧 CV 约 95 ms 的绝大部分
+        val n = w * h
+        val ex = IntArray(n); val ey = IntArray(n); val ea = FloatArray(n)
+        var m = 0
+        for (j in 2 until h - 2) for (i in 2 until w - 2) {
+            val p = j * w + i
+            val ay = abs(gy[p]); val ax = abs(gx[p])
+            if (ay < 0.3f || ay < 2.5f * ax) continue
+            ex[m] = i; ey[m] = j
+            ea[m] = Math.toDegrees(atan((-gx[p] / gy[p]).toDouble())).toFloat()
+            m++
+        }
         for (a in angles) {
             java.util.Arrays.fill(acc, 0f)
             val t = tan(Math.toRadians(a.toDouble())).toFloat()
-            for (j in 2 until h - 2) for (i in 2 until w - 2) {
-                val p = j * w + i
-                val ay = abs(gy[p]); val ax = abs(gx[p])
-                if (ay < 0.3f || ay < 2.5f * ax) continue
-                // 梯度方向需与该角度一致
-                val la = Math.toDegrees(atan((-gx[p] / gy[p]).toDouble())).toFloat()
+            for (k in 0 until m) {
                 // 阶梯状锯齿边缘的局部角度误差很大，只做粗过滤，精确角度交给 Hough 峰值
-                if (abs(la - a) > 8f) continue
-                val rho = (j - (i - w / 2f) * t).roundToInt() + h / 2
+                if (abs(ea[k] - a) > 8f) continue
+                val rho = (ey[k] - (ex[k] - w / 2f) * t).roundToInt() + h / 2
                 if (rho in 0 until rhoN) acc[rho] += 1f
             }
             for (r in 1 until rhoN - 1) {
