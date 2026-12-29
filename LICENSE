@@ -1,0 +1,34 @@
+MIT License with Non-Commercial Condition
+
+Copyright (c) 2026 Dxboy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, and/or sublicense copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+1. Non-Commercial. The Software, and any work derived from it, may not be used
+   for Commercial Purposes. "Commercial Purposes" means selling the Software or
+   a derived work; offering it as part of a paid product or service; using it
+   to generate revenue, including through advertising or in-app purchases; or
+   using it within a for-profit organization for that organization's business.
+   Commercial use requires separate written permission from the copyright
+   holder.
+
+2. The above copyright notice, this permission notice and the Non-Commercial
+   condition shall be included in all copies or substantial portions of the
+   Software.
+
+Third-party components (models and libraries) remain under their own licenses;
+see THIRD_PARTY.md. This condition does not restrict rights granted by those
+licenses for the third-party components themselves.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
