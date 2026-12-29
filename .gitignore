@@ -13,3 +13,6 @@ tools/models/out/build/
 tools/models/out/vis/
 # 转换产物：模型已复制到 app/src/main/assets，测试数据已复制到 app/src/test/resources
 tools/models/out/
+
+__pycache__/
+*.pyc
