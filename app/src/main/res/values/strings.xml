@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">取景</string>
+    <string name="tile_label">AI 摄影助手</string>
+    <string name="notif_channel">AI 摄影助手运行状态</string>
+    <string name="notif_title">取景 · AI 摄影助手运行中</string>
+    <string name="notif_text">仅分析相机取景画面，不保存、不上传</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">继续</string>
+    <string name="action_stop">停止</string>
+</resources>

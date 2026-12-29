@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="quick_start"
+        android:shortcutShortLabel="@string/tile_label">
+        <intent
+            android:action="com.frameai.QUICK_START"
+            android:targetClass="com.frameai.ui.MainActivity"
+            android:targetPackage="com.frameai" />
+    </shortcut>
+</shortcuts>
